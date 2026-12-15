@@ -1,7 +1,7 @@
-import * as drive from './drive.js?v=202612151213';
-import { bounds, css, drawAll, drawInk, drawPaper, images, pageArea, shapePath, BOXED, thumbnail, FONT, LINE } from './render.js?v=202612151213';
-import { CLIENT_ID } from './config.js?v=202612151213';
-import { contentKey, merge, pending, syncNote } from './sync.js?v=202612151213';
+import * as drive from './drive.js?v=202612152334';
+import { bounds, css, drawAll, drawInk, drawPaper, images, pageArea, shapePath, BOXED, thumbnail, FONT, LINE } from './render.js?v=202612152334';
+import { CLIENT_ID } from './config.js?v=202612152334';
+import { contentKey, merge, pending, syncNote } from './sync.js?v=202612152334';
 
 const $ = s => document.querySelector(s);
 const el = (tag, attrs = {}, ...kids) => {

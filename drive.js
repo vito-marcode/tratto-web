@@ -11,7 +11,7 @@ let tokenClient = null;
 let pending = null;
 // The session is kept in this browser until it expires (about an hour, Google's limit for web apps
 // without a server): reloading or reopening the page within that time needs no new sign-in.
-const saved = JSON.parse(localStorage.getItem('tratto.session') || 'null');
+const saved = globalThis.localStorage ? JSON.parse(localStorage.getItem('tratto.session') || 'null') : null; // none outside a browser (node tests)
 let token = saved?.token || null;
 let tokenExpires = saved?.expires || 0;
 const keep = () => localStorage.setItem('tratto.session', JSON.stringify({ token, expires: tokenExpires }));
