@@ -1,7 +1,7 @@
-import * as drive from './drive.js?v=202612151114';
-import { bounds, css, drawAll, drawInk, drawPaper, images, pageArea, shapePath, BOXED, thumbnail, FONT, LINE } from './render.js?v=202612151114';
-import { CLIENT_ID } from './config.js?v=202612151114';
-import { contentKey, merge, pending, syncNote } from './sync.js?v=202612151114';
+import * as drive from './drive.js?v=202612151122';
+import { bounds, css, drawAll, drawInk, drawPaper, images, pageArea, shapePath, BOXED, thumbnail, FONT, LINE } from './render.js?v=202612151122';
+import { CLIENT_ID } from './config.js?v=202612151122';
+import { contentKey, merge, pending, syncNote } from './sync.js?v=202612151122';
 
 const $ = s => document.querySelector(s);
 const el = (tag, attrs = {}, ...kids) => {
@@ -296,7 +296,7 @@ class Editor {
 
   clampView() {
     const a = pageArea(this.note);
-    const minS = (this.note.ext ? 0.08 : 0.4) * this.w / this.note.pageWidth, maxS = 4 * this.w / this.note.pageWidth;
+    const minS = (this.note.ext ? 0.02 : 0.15) * this.w / this.note.pageWidth, maxS = 4 * this.w / this.note.pageWidth;
     this.s = Math.min(maxS, Math.max(minS, this.s));
     if (!this.note.ext) {
       const pw = this.note.pageWidth * this.s;
