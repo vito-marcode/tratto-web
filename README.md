@@ -15,4 +15,5 @@ browser (IndexedDB) and sent at the next chance.
 
 
 Tests: `node test/merge.test.mjs` runs the merge cases in `test/merge-cases.json`, shared with the
-Android app's unit test. Run `./bump.sh` before committing.
+Android app's unit test. `test/run-harness.sh` runs the whole app in headless Chrome against an
+in-memory Drive (synthetic notes): sync, merges, offline, expired sign-in. Run `./bump.sh` before committing.

@@ -1,0 +1,231 @@
+<!DOCTYPE html><html><head><meta charset=utf-8><link rel=stylesheet href=../style.css><title>running</title>
+<style>body{width:1400px;height:900px}</style></head><body>
+<script type=module>
+// End-to-end sync test of the web app against an in-memory Drive. Run: test/run-harness.sh
+// The notes are synthetic (no real data in the repo): 5 notes, the one under test untitled.
+const MAIN = '36805b41-fadb-4b5c-91e8-80582694d377';
+let eid = 1e14;
+const inkEl = (x, y) => ({ id: ++eid, type: 'ink', hl: false, color: -14734780, w: 3, t0: 1.79e12,
+  pts: Array.from({ length: 12 }, (_, i) => [x + i * 6, y + Math.sin(i / 2) * 8, 0.4, i * 8]).flat() });
+const NOTES = [MAIN, ...[1, 2, 3, 4].map(i => `0000000${i}-0000-4000-8000-00000000000${i}`)].map((id, k) => ({
+  id, title: k ? `Nota ${k}` : '', created: 1.79e12, updated: 1.79e12 + k, paper: 'DOTS', pageWidth: 2200,
+  elements: Array.from({ length: k ? 5 : 60 }, (_, i) => inkEl(100 + (i % 10) * 180, 200 + Math.floor(i / 10) * 150)),
+}));
+// ---- simulated Google Identity + Drive (in memory, with revisions) ----
+const files = new Map(); let seq = 0, rseq = 0; const log = [];
+const h = s => { let x = 5381; for (const c of s) x = (x * 33 + c.charCodeAt(0)) >>> 0; return x.toString(16); };
+const D = { files, log, offline: false, token: 't1', beforeUpload: null };
+const put = (meta, body, id) => {
+  id ??= 'f' + (++seq); const old = files.get(id);
+  const f = { ...(old || { createdTime: new Date(Date.now() + seq).toISOString(), revisions: [] }), ...meta, id, body: body ?? old?.body, trashed: meta.trashed ?? old?.trashed ?? false };
+  f.appProperties = { ...(old?.appProperties || {}), ...(meta.appProperties || {}) }; f.md5Checksum = h(f.body || '');
+  f.version = String((Number(old?.version) || 0) + 2);
+  if (body !== undefined) f.revisions = [...f.revisions, { id: 'r' + (++rseq), md5Checksum: f.md5Checksum, body }];
+  files.set(id, f); return f;
+};
+D.put = put;
+const folder = put({ name: 'Tratto', mimeType: 'application/vnd.google-apps.folder' }, '');
+for (const n of NOTES) put({ name: n.id, parents: [folder.id], appProperties: { kind: 'note', noteId: n.id } }, JSON.stringify(n));
+window.__drive = D;
+window.google = { accounts: { oauth2: { initTokenClient: o => ({ requestAccessToken: () => setTimeout(() => o.callback({ access_token: D.token, expires_in: 3600 }), 10) }), revoke: () => {} } } };
+const json = (o, status = 200) => new Response(JSON.stringify(o), { status });
+const pub = ({ body, revisions, ...f }) => f;
+window.fetch = async (url, opts = {}) => {
+  if (D.offline) throw new TypeError('Failed to fetch');
+  const u = new URL(url), m = opts.method || 'GET'; log.push(m + ' ' + u.pathname + u.search.slice(0, 60));
+  if (opts.headers?.Authorization !== 'Bearer ' + D.token) return json({ error: 'expired' }, 401);
+  const path = u.pathname.split('/files/')[1] || '';
+  const [id, sub, rev] = path.split('/');
+  if (u.pathname.endsWith('/files') && m === 'GET') {
+    const q = u.searchParams.get('q');
+    let list = [...files.values()].filter(f => !f.trashed);
+    if (q.includes("name='Tratto'")) list = list.filter(f => f.name === 'Tratto'); else list = list.filter(f => (f.parents || []).includes(folder.id));
+    return json({ files: list.map(pub) });
+  }
+  if (u.pathname.endsWith('/files') && m === 'POST' && !u.pathname.includes('upload')) return json(put(JSON.parse(opts.body), ''));
+  if (u.pathname.includes('/upload/')) {
+    const text = await opts.body.text(); const parts = text.split(/--tratto[a-z0-9]+/);
+    const meta = JSON.parse(parts[1].split('\r\n\r\n')[1]); const body = parts[2].split('\r\n\r\n').slice(1).join('\r\n\r\n').replace(/\r\n$/, '');
+    if (id && D.beforeUpload) { const f = D.beforeUpload; D.beforeUpload = null; f(id); }
+    const f = put(meta, body, id || undefined); return json({ id: f.id, md5Checksum: f.md5Checksum, version: f.version });
+  }
+  const f = files.get(id);
+  if (!f) return json({ error: 'notFound' }, 404);
+  if (sub === 'revisions' && !rev) return json({ revisions: f.revisions.map(({ body, ...r }) => r) });
+  if (sub === 'revisions') return new Response(f.revisions.find(r => r.id === rev).body);
+  if (m === 'GET') return u.searchParams.get('alt') === 'media' ? new Response(f.body) : json({ id, md5Checksum: f.md5Checksum, trashed: f.trashed, version: f.version });
+  if (m === 'PATCH') { put(JSON.parse(opts.body), undefined, id); return json({ id }); }
+  return new Response('not mocked', { status: 500 });
+};
+window.confirm = () => true; window.alert = m => log.push('ALERT ' + m);
+// In-memory IndexedDB (just what sync.js uses). The real one answers in real time while the
+// test's waits run on Chrome's virtual clock, which made the test fail at random.
+{
+  const stores = new Map();
+  const later = f => setTimeout(f, 0);
+  const req = run => { const r = {}; later(() => { r.result = run(); r.onsuccess?.(); }); return r; };
+  const db = { transaction: (name) => {
+    if (!stores.has(name)) stores.set(name, new Map());
+    const m = stores.get(name); const t = {};
+    const store = {
+      put: (v, k) => req(() => { m.set(k, structuredClone(v)); return k; }),
+      get: k => req(() => structuredClone(m.get(k))),
+      delete: k => req(() => { m.delete(k); }),
+      getAll: () => req(() => [...m.values()].map(v => structuredClone(v))),
+      count: () => req(() => m.size),
+    };
+    t.objectStore = () => store;
+    later(() => later(() => t.oncomplete?.()));
+    return t;
+  }, createObjectStore: name => stores.set(name, new Map()) };
+  Object.defineProperty(window, 'indexedDB', { value: { open: () => { const r = { result: db }; later(() => { r.onupgradeneeded?.(); r.onsuccess?.(); }); return r; } } });
+}
+await import('../app.js');
+window.dispatchEvent(new Event('load'));
+
+const out = []; let fails = 0;
+const say = s => { out.push(s); document.title = out.join(' | '); };
+const check = (name, ok, extra = '') => { if (!ok) fails++; say(`${ok ? 'PASS' : 'FAIL'} ${name}${extra ? ' — ' + extra : ''}`); };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const until = async (f, ms = 8000) => { for (let t = 0; t < ms; t += 50) { try { if (f()) return true; } catch {} await sleep(50); } return false; };
+const mainId = MAIN;
+const mainFile = () => [...files.values()].filter(f => !f.trashed).find(f => f.appProperties?.noteId === mainId);
+const body = () => JSON.parse(mainFile().body);
+const ids = () => body().elements.map(e => e.id);
+const count = () => body().elements.length;
+const notesOnDrive = () => [...files.values()].filter(f => !f.trashed && f.appProperties?.kind === 'note').length;
+const status = () => document.querySelector('#status')?.textContent || '';
+const tabletWrite = mutate => { const n = body(); mutate(n); put({}, JSON.stringify(n), mainFile().id); };
+const pendingCount = () => new Promise(res => { const r = indexedDB.open('tratto', 1); r.onsuccess = () => { const t = r.result.transaction('pending').objectStore('pending').count(); t.onsuccess = () => res(t.result); }; });
+const editorIds = () => window.__editor ? null : null;
+let page, rect;
+const stroke = async (x0, y0) => {
+  page = document.querySelector('#page'); rect = page.getBoundingClientRect();
+  const ev = (type, x, y) => page.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 7, pointerType: 'pen', pressure: 0.4, tiltX: 20, tiltY: 10, button: 0, buttons: type === 'pointerup' ? 0 : 1, clientX: rect.left + x, clientY: rect.top + y }));
+  ev('pointerdown', x0, y0);
+  for (let i = 1; i <= 20; i++) { ev('pointermove', x0 + i * 8, y0 + Math.sin(i / 3) * 20); await sleep(8); }
+  ev('pointerup', x0 + 160, y0);
+};
+const undo = () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true }));
+// The list can redraw right after a click (its refresh finishing): a click on the old card is
+// lost. Click again until the editor is open.
+const openMain = async () => {
+  const opened = await until(() => {
+    if (document.querySelector('#page')) return true;
+    [...document.querySelectorAll('.card')].find(c => c.querySelector('.card-title').textContent === 'Nota senza titolo')?.click();
+    return false;
+  }, 15000);
+  if (!opened) throw new Error('note did not open');
+  await sleep(300);
+};
+try {
+  await until(() => document.querySelector('.login button'));
+  document.querySelector('.login button').click();
+  await until(() => document.querySelectorAll('.card').length === 5);
+  check('list shows the 5 notes', document.querySelectorAll('.card').length === 5);
+  await openMain();
+  const before = count();
+  check('legacy file has no del', !('del' in body()));
+
+  // 1. a stroke reaches Drive, with tombstones field (format upgrade)
+  await stroke(300, 300);
+  check('stroke saved', await until(() => count() === before + 1), `count=${count()}`);
+  check('file now has del', 'del' in body());
+  const s1 = ids().at(-1);
+
+  // 2. tablet edits the same note on Drive while the web draws: both kept
+  tabletWrite(n => n.elements.push({ id: 999, type: 'text', text: 'dal tablet', x: 100, b: 200, s: 40, color: -14734780, alts: [] }));
+  await stroke(300, 450);
+  check('concurrent edit merged', await until(() => count() === before + 3), `count=${count()}`);
+  check('tablet text kept', ids().includes(999));
+
+  // 3. the 30 s poll takes in a tablet change without local edits
+  tabletWrite(n => n.elements.push({ id: 998, type: 'text', text: 'poll', x: 100, b: 300, s: 40, color: -14734780, alts: [] }));
+  check('poll brings tablet change into the editor (file untouched)', await until(() => /altrove/.test(status()), 40000), status());
+
+  // 4. a stale copy without our latest stroke overwrites Drive (saves crossing): stroke comes back
+  const s2 = ids().find(i => i !== s1 && i > 1e15 && !String(i).startsWith('99'));
+  const stale = body();
+  await stroke(300, 600);
+  check('stroke 3 saved', await until(() => count() === before + 5), `count=${count()}`);
+  const s3 = ids().at(-1);
+  put({}, JSON.stringify(stale), mainFile().id); // tablet writes a copy that never saw stroke 3
+  check('stale overwrite happened', !ids().includes(s3));
+  check('stroke 3 restored by the web (absence is not deletion)', await until(() => ids().includes(s3), 40000));
+
+  // 5. someone saves between the web's download and upload: caught via revisions
+  await stroke(500, 300);
+  D.beforeUpload = fid => { const n = JSON.parse(files.get(fid).body); n.elements.push({ id: 997, type: 'text', text: 'intruso', x: 100, b: 400, s: 40, color: -14734780, alts: [] }); put({}, JSON.stringify(n), fid); };
+  check('intruder element kept after crossing save', await until(() => ids().includes(997) && count() === before + 7), `count=${count()} has997=${ids().includes(997)}`);
+
+  // 6. undo on the web = deletion: tombstone; a stale tablet copy with the element does not bring it back
+  let c = count();
+  await stroke(500, 450);
+  check('stroke 5 saved', await until(() => count() === c + 1), `count=${count()}`);
+  const last = ids().at(-1);
+  const beforeUndo = body();
+  undo();
+  check('undo removes element on Drive with tombstone', await until(() => !ids().includes(last) && body().del[String(last)]), `count=${count()} del=${Object.keys(body().del).length}`);
+  put({}, JSON.stringify({ ...beforeUndo, del: {} }), mainFile().id); // stale copy still holding it
+  c = count();
+  await stroke(300, 750);
+  check('deleted element stays deleted after stale copy', await until(() => !ids().includes(last) && count() === c) , `count=${count()} (was ${c}) has=${ids().includes(last)}`);
+  // after the stale copy: the stroke just drawn is there too
+  c = count();
+
+  // 7. the tablet deletes an element (tombstone): gone on the web too
+  tabletWrite(n => { n.elements = n.elements.filter(e => e.id !== 999); n.del = { ...n.del, 999: Date.now() }; });
+  await stroke(600, 750);
+  check('tablet deletion applied, web stroke kept', await until(() => !ids().includes(999) && count() === c), `count=${count()} (expected ${c})`);
+
+  // 8. offline: edits kept in the browser, saved when back online
+  c = count();
+  D.offline = true;
+  await stroke(700, 300);
+  check('offline: status says kept here', await until(() => /restano qui/.test(status())), status());
+  check('offline: pending in IndexedDB', (await pendingCount()) === 1);
+  D.offline = false; window.dispatchEvent(new Event('online'));
+  check('back online: saved', await until(() => count() === c + 1), `count=${count()} (expected ${c + 1})`);
+  await sleep(500);
+  check('pending cleared', (await pendingCount()) === 0);
+
+  // 9. expired sign-in: edits kept, saved after signing in again
+  c = count();
+  D.token = 't2';
+  await stroke(700, 450);
+  check('expired: banner shown', await until(() => document.querySelector('#reauth')));
+  check('expired: pending kept', (await pendingCount()) === 1);
+  document.querySelector('#reauth button').click();
+  check('after sign-in: saved', await until(() => count() === c + 1), `count=${count()} (expected ${c + 1})`);
+
+  // 10. leaving the note while offline, then online on the list: flushed
+  c = count();
+  D.offline = true;
+  await stroke(700, 600);
+  await sleep(200);
+  document.querySelector('.editor-bar button').click(); // back
+  await until(() => document.querySelector('#grid'));
+  check('left offline: pending kept', (await pendingCount()) === 1);
+  D.offline = false; window.dispatchEvent(new Event('online'));
+  check('list flushes pending once online', await until(() => count() === c + 1), `count=${count()} (expected ${c + 1})`);
+  await sleep(500);
+  check('pending cleared after flush', (await pendingCount()) === 0);
+
+  // 11. note deleted on the tablet while open here without edits: not recreated
+  await openMain();
+  const fid = mainFile().id;
+  put({ trashed: true }, undefined, fid);
+  check('deleted elsewhere: shown, not recreated', await until(() => /Eliminata altrove/.test(status()), 40000) && notesOnDrive() === 4, status());
+  put({ trashed: false }, undefined, fid);
+  check('no conflict copies, notes on Drive = 5', notesOnDrive() === 5);
+  check('no alerts', log.filter(l => l.startsWith('ALERT')).length === 0);
+  // a Drive version bump without content change: nothing uploaded
+  const uploads = () => log.filter(l => l.startsWith('PATCH /upload')).length;
+  const u0 = uploads(); put({ name: mainFile().name }, undefined, fid);
+  await sleep(31000);
+  check('version-only bump: no upload', uploads() === u0, `uploads ${u0}->${uploads()}`);
+} catch (e) { fails++; say('ERROR ' + e.message + ' ' + e.stack); }
+say(fails ? `${fails} FAILED` : 'ALL PASSED');
+document.title = (fails ? 'FAILED' : 'PASSED') + ' :: ' + out.join(' | ');
+document.body.insertAdjacentHTML('beforeend', '<pre id=result>' + out.join('\n') + '</pre>');
+</script></body></html>
