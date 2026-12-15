@@ -350,7 +350,7 @@ class Editor {
 
   down(e) {
     document.querySelector('.palette')?.remove();
-    this.canvas.setPointerCapture(e.pointerId);
+    try { this.canvas.setPointerCapture(e.pointerId); } catch { /* pointer already gone */ }
     const touch = e.pointerType === 'touch';
     if ((touch && !settings.fingerDraws) || e.button === 1 || (this.space && e.pointerType === 'mouse')) {
       this.pointers.set(e.pointerId, [e.offsetX, e.offsetY]);
