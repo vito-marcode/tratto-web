@@ -36,7 +36,10 @@ const savePrefs = () => {
 
 // ---- Drive state ----------------------------------------------------------------------
 
-/** noteId → { fileId, version, note } */
+/**
+ * noteId → { fileId, md5, note }. Changes are detected by the file's MD5 and then by content:
+ * Drive's `version` moves by itself, without edits, and must not be read as a change.
+ */
 const notes = new Map();
 /** image name → fileId */
 const imageFiles = new Map();
@@ -55,6 +58,26 @@ images.get = name => {
   return null;
 };
 
+/** The content that matters (no `updated`), with sorted keys and 2-decimal numbers: equal key = same note. */
+function key(n) {
+  const norm = v => Array.isArray(v) ? v.map(norm) : v && typeof v === 'object'
+    ? Object.fromEntries(Object.keys(v).sort().map(k => [k, norm(v[k])])) : typeof v === 'number' ? r2(v) : v;
+  return JSON.stringify(norm({ title: n.title, paper: n.paper, ext: !!n.ext, elements: n.elements }));
+}
+
+/** Three-way merge, as on the tablet: Drive's copy with what was added/changed/deleted here on top. */
+function merge(base, ours, theirs) {
+  const k = e => key({ elements: [e] });
+  const b = new Map(base.elements.map(e => [e.id, e])), o = new Map(ours.elements.map(e => [e.id, e]));
+  const deletedHere = new Set([...b.keys()].filter(id => !o.has(id)));
+  const changedHere = new Map(ours.elements.filter(e => b.has(e.id) && k(b.get(e.id)) !== k(e)).map(e => [e.id, e]));
+  const theirIds = new Set(theirs.elements.map(e => e.id));
+  const elements = [...theirs.elements.filter(e => !deletedHere.has(e.id)).map(e => changedHere.get(e.id) || e),
+    ...ours.elements.filter(e => (!b.has(e.id) || changedHere.has(e.id)) && !theirIds.has(e.id))];
+  const pick = f => (ours[f] !== base[f] ? ours[f] : theirs[f]);
+  return { ...theirs, title: pick('title'), paper: pick('paper'), ext: pick('ext'), updated: Math.max(ours.updated, theirs.updated), elements };
+}
+
 const fileName = n => `${n.title.trim() || 'Nota senza titolo'} (${n.id.slice(0, 8)}).tratto.json`;
 const encode = n => JSON.stringify(n);
 
@@ -69,11 +92,10 @@ async function refresh() {
     if (p.kind !== 'note' || !p.noteId) return;
     seen.add(p.noteId);
     const have = notes.get(p.noteId);
-    if (have && have.version === Number(f.version)) return;
-    if (editor?.note.id === p.noteId && editor.dirty) return; // being edited here: the editor decides
+    if (have && have.md5 === f.md5Checksum) return;
+    if (editor?.note.id === p.noteId) return; // open here: the editor checks it itself
     const note = JSON.parse(await drive.downloadText(f.id));
-    notes.set(p.noteId, { fileId: f.id, version: Number(f.version), note, thumb: null });
-    if (editor?.note.id === p.noteId) editor.load(note, Number(f.version));
+    notes.set(p.noteId, { fileId: f.id, md5: f.md5Checksum, note, thumb: null });
   }));
   for (const id of [...notes.keys()]) if (!seen.has(id) && editor?.note.id !== id) notes.delete(id);
   setStatus('');
@@ -83,7 +105,7 @@ async function refresh() {
 async function saveNote(note, entry) {
   const meta = { name: fileName(note), appProperties: { kind: 'note', noteId: note.id } };
   const r = await drive.upload(entry?.fileId || null, meta, encode(note), 'application/json');
-  const e = { fileId: r.id, version: Number(r.version), note, thumb: null };
+  const e = { fileId: r.id, md5: r.md5Checksum, note, thumb: null };
   notes.set(note.id, e);
   return e;
 }
@@ -146,7 +168,7 @@ function showList() {
 function openNote(id) {
   const e = notes.get(id);
   if (!e) return;
-  editor = new Editor(e.note, e.version);
+  editor = new Editor(e.note, e.md5);
 }
 
 function fail(err) {
@@ -158,9 +180,10 @@ function fail(err) {
 // ---- editor ---------------------------------------------------------------------------
 
 class Editor {
-  constructor(note, version) {
+  constructor(note, md5) {
     this.note = structuredClone(note);
-    this.version = version;
+    this.base = structuredClone(note); // as last loaded/saved: the base for merging
+    this.md5 = md5;
     this.undo = []; this.redo = [];
     this.dirty = false;
     this.nextId = Date.now() * 1000;
@@ -512,22 +535,22 @@ class Editor {
     setStatus('Salvataggio…');
     try {
       this.note.updated = Date.now();
-      const entry = notes.get(this.note.id);
+      let entry = notes.get(this.note.id);
       if (entry) {
         const m = await drive.meta(entry.fileId);
-        if (Number(m.version) !== this.version && !m.trashed) {
-          // changed elsewhere meanwhile: keep both
-          const copy = { ...structuredClone(this.note), id: crypto.randomUUID(), title: (this.note.title.trim() || 'Nota') + ' (conflitto)' };
-          await saveNote(copy, null);
-          alert('La nota è stata modificata anche altrove: la tua versione è stata salvata come «' + copy.title + '», qui vedi quella aggiornata.');
+        if (m.trashed) entry = null; // deleted elsewhere while open here: saved again as new
+        else if (m.md5Checksum !== this.md5) {
           const remote = JSON.parse(await drive.downloadText(entry.fileId));
-          notes.set(remote.id, { fileId: entry.fileId, version: Number(m.version), note: remote, thumb: null });
-          this.load(remote, Number(m.version));
-          return;
+          if (key(remote) !== key(this.base)) {
+            // really changed elsewhere too: put both sets of changes together
+            this.note = merge(this.base, this.note, remote);
+            this.invalidate();
+          }
         }
       }
-      const e = await saveNote(structuredClone(this.note), entry && !(await drive.meta(entry.fileId)).trashed ? entry : null);
-      this.version = e.version;
+      const snapshot = structuredClone(this.note);
+      const e = await saveNote(snapshot, entry);
+      this.md5 = e.md5; this.base = snapshot;
       setStatus(this.dirty ? 'Modificato' : 'Salvato');
     } catch (err) {
       this.dirty = true;
@@ -539,9 +562,9 @@ class Editor {
     }
   }
 
-  load(note, version) {
+  load(note, md5) {
     this.closeText();
-    this.note = structuredClone(note); this.version = version;
+    this.note = structuredClone(note); this.base = structuredClone(note); this.md5 = md5;
     this.undo = []; this.redo = []; this.dirty = false;
     $('#title').value = note.title; $('#paper').value = note.paper;
     this.syncUi(); this.invalidate();
@@ -552,12 +575,13 @@ class Editor {
     try {
       const entry = notes.get(this.note.id); if (!entry) return;
       const m = await drive.meta(entry.fileId);
-      if (Number(m.version) !== this.version && !this.dirty) {
-        const remote = JSON.parse(await drive.downloadText(entry.fileId));
-        notes.set(remote.id, { fileId: entry.fileId, version: Number(m.version), note: remote, thumb: null });
-        this.load(remote, Number(m.version));
-        setStatus('Aggiornata dal tablet');
-      }
+      if (m.md5Checksum === this.md5 || m.trashed) return;
+      const remote = JSON.parse(await drive.downloadText(entry.fileId));
+      if (this.dirty || this.saving) return; // the save will merge
+      if (key(remote) === key(this.base)) { this.md5 = m.md5Checksum; return; } // same content
+      notes.set(remote.id, { fileId: entry.fileId, md5: m.md5Checksum, note: remote, thumb: null });
+      this.load(remote, m.md5Checksum);
+      setStatus('Aggiornata dal tablet');
     } catch { /* offline: try later */ }
   }
 

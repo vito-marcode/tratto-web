@@ -70,23 +70,23 @@ export async function folder() {
   return (folderId = made.id);
 }
 
-/** Every file in the folder: { id, version, modifiedTime, appProperties }. */
+/** Every file in the folder: { id, md5Checksum, modifiedTime, appProperties }. */
 export async function list() {
   const f = await folder();
   const out = []; let page = '';
   do {
     const r = await call(`${API}/files?pageSize=1000&q=${q(`'${f}' in parents and trashed=false`)}` +
-      `&fields=${q('nextPageToken,files(id,version,modifiedTime,appProperties)')}` + (page ? `&pageToken=${q(page)}` : ''));
+      `&fields=${q('nextPageToken,files(id,md5Checksum,modifiedTime,appProperties)')}` + (page ? `&pageToken=${q(page)}` : ''));
     out.push(...r.files); page = r.nextPageToken || '';
   } while (page);
   return out;
 }
 
-export const meta = id => call(`${API}/files/${id}?fields=id,version,trashed`);
+export const meta = id => call(`${API}/files/${id}?fields=id,md5Checksum,trashed`);
 export const downloadText = id => call(`${API}/files/${id}?alt=media`, {}, 'text');
 export const downloadBlob = id => call(`${API}/files/${id}?alt=media`, {}, 'blob');
 
-/** Creates (id null) or replaces a file; returns { id, version }. */
+/** Creates (id null) or replaces a file; returns { id, md5Checksum }. */
 export async function upload(id, metadata, body, mime) {
   if (!id) metadata = { ...metadata, parents: [await folder()] };
   const boundary = 'tratto' + Math.random().toString(36).slice(2);
@@ -94,7 +94,7 @@ export async function upload(id, metadata, body, mime) {
     `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(metadata)}\r\n`,
     `--${boundary}\r\nContent-Type: ${mime}\r\n\r\n`, body, `\r\n--${boundary}--\r\n`,
   ]);
-  return call(`${UPLOAD}/files${id ? '/' + id : ''}?uploadType=multipart&fields=id,version`, {
+  return call(`${UPLOAD}/files${id ? '/' + id : ''}?uploadType=multipart&fields=id,md5Checksum`, {
     method: id ? 'PATCH' : 'POST', headers: { 'Content-Type': `multipart/related; boundary=${boundary}` }, body: blob,
   });
 }
