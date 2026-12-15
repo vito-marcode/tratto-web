@@ -18,7 +18,7 @@
 //   untouched here are taken as deleted, as those versions meant.
 // Drive v3 has no conditional write: after each upload the file's revisions are read, and if
 // someone saved between our download and our upload, their revision is merged in and uploaded again.
-import * as drive from './drive.js?v=202612151122';
+import * as drive from './drive.js?v=202612151213';
 
 export const KEEP_TOMBSTONES_MS = 90 * 24 * 3600 * 1000;
 

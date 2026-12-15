@@ -1,7 +1,7 @@
-import * as drive from './drive.js?v=202612151122';
-import { bounds, css, drawAll, drawInk, drawPaper, images, pageArea, shapePath, BOXED, thumbnail, FONT, LINE } from './render.js?v=202612151122';
-import { CLIENT_ID } from './config.js?v=202612151122';
-import { contentKey, merge, pending, syncNote } from './sync.js?v=202612151122';
+import * as drive from './drive.js?v=202612151213';
+import { bounds, css, drawAll, drawInk, drawPaper, images, pageArea, shapePath, BOXED, thumbnail, FONT, LINE } from './render.js?v=202612151213';
+import { CLIENT_ID } from './config.js?v=202612151213';
+import { contentKey, merge, pending, syncNote } from './sync.js?v=202612151213';
 
 const $ = s => document.querySelector(s);
 const el = (tag, attrs = {}, ...kids) => {
@@ -610,7 +610,9 @@ function loginScreen(message) {
   document.body.replaceChildren(el('div', { class: 'login' },
     el('h1', {}, 'Tratto'),
     el('p', {}, 'Le tue note scritte a mano, salvate nella cartella «Tratto» del tuo Google Drive e allineate con il tablet.'),
-    el('button', { class: 'primary big', onclick: () => drive.signIn().then(start).catch(e => loginScreen(e.message)) }, icon('login'), 'Accedi con Google'),
+    el('button', { class: 'primary big', onclick: () => drive.signIn().then(start).catch(e => loginScreen(e.message)) }, icon('login'),
+      drive.signedInBefore() && drive.account() ? 'Continua come ' + (drive.account().name || drive.account().email) : 'Accedi con Google'),
+    drive.signedInBefore() && drive.account() ? el('p', { class: 'small' }, drive.account().email) : '',
     el('p', { class: 'small' }, 'Tratto vede solo i file che crea lui, non il resto del tuo Drive.'),
     message ? el('p', { class: 'error' }, message) : '',
   ));
@@ -618,7 +620,7 @@ function loginScreen(message) {
 
 function authBanner() {
   if ($('#reauth')) return;
-  document.body.append(el('div', { id: 'reauth' }, 'La sessione Google è scaduta. ',
+  document.body.append(el('div', { id: 'reauth' }, 'La sessione Google è scaduta (dura circa un\'ora). Le modifiche restano qui finché non ti ricolleghi. ',
     el('button', { class: 'primary', onclick: () => drive.signIn().then(() => { $('#reauth')?.remove(); editor?.save(); flushPending().catch(fail); }).catch(() => {}) }, 'Accedi di nuovo')));
 }
 
@@ -633,5 +635,6 @@ window.addEventListener('load', () => {
   drive.init(CLIENT_ID);
   drive.events.onAuthNeeded = authBanner;
   addEventListener('online', () => { editor?.save(); if (drive.hasToken()) flushPending().catch(fail); });
-  loginScreen();
+  if (drive.hasToken()) start(); // session still valid: straight to the notes
+  else loginScreen();
 });

@@ -8,9 +8,16 @@ const UPLOAD = 'https://www.googleapis.com/upload/drive/v3';
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
 
 let tokenClient = null;
-let token = null;
-let tokenExpires = 0;
 let pending = null;
+// The session is kept in this browser until it expires (about an hour, Google's limit for web apps
+// without a server): reloading or reopening the page within that time needs no new sign-in.
+const saved = JSON.parse(localStorage.getItem('tratto.session') || 'null');
+let token = saved?.token || null;
+let tokenExpires = saved?.expires || 0;
+const keep = () => localStorage.setItem('tratto.session', JSON.stringify({ token, expires: tokenExpires }));
+
+/** The Google account last used here, { name, email }, to offer "continue as". */
+export const account = () => JSON.parse(localStorage.getItem('tratto.account') || 'null');
 
 /** Called when a token is needed but cannot be got without a click (popup). */
 export const events = { onAuthNeeded: () => {} };
@@ -24,7 +31,11 @@ export function init(clientId) {
       if (r.error) { p?.reject(new Error(r.error_description || r.error)); return; }
       token = r.access_token;
       tokenExpires = Date.now() + (Number(r.expires_in) - 60) * 1000;
+      keep();
       localStorage.setItem('tratto.signedIn', '1');
+      // who it is, to greet them next time (Drive tells it with the same permission)
+      call(`${API}/about?fields=user(displayName,emailAddress)`).then(a =>
+        localStorage.setItem('tratto.account', JSON.stringify({ name: a.user.displayName, email: a.user.emailAddress }))).catch(() => {});
       p?.resolve(token);
     },
     error_callback: e => { const p = pending; pending = null; p?.reject(new Error(e.message || e.type || 'login')); },
@@ -38,7 +49,8 @@ export const hasToken = () => !!token && Date.now() < tokenExpires;
 export function signIn() {
   return new Promise((resolve, reject) => {
     pending = { resolve, reject };
-    tokenClient.requestAccessToken({ prompt: signedInBefore() ? '' : 'consent' });
+    // same account as last time: Google's window closes by itself, without asking again
+    tokenClient.requestAccessToken({ prompt: signedInBefore() ? '' : 'consent', login_hint: account()?.email || '' });
   });
 }
 
@@ -46,12 +58,14 @@ export function signOut() {
   if (token) google.accounts.oauth2.revoke(token, () => {});
   token = null; tokenExpires = 0;
   localStorage.removeItem('tratto.signedIn');
+  localStorage.removeItem('tratto.session');
+  localStorage.removeItem('tratto.account');
 }
 
 async function call(url, opts = {}, as = 'json') {
   if (!hasToken()) { events.onAuthNeeded(); throw new Error('auth'); }
   const res = await fetch(url, { ...opts, headers: { ...(opts.headers || {}), Authorization: `Bearer ${token}` } });
-  if (res.status === 401) { token = null; events.onAuthNeeded(); throw new Error('auth'); }
+  if (res.status === 401) { token = null; tokenExpires = 0; localStorage.removeItem('tratto.session'); events.onAuthNeeded(); throw new Error('auth'); }
   if (res.status === 404 && opts.missingOk) return null;
   if (!res.ok) throw new Error(`Drive ${res.status}: ${(await res.text()).slice(0, 300)}`);
   return as === 'json' ? res.json() : as === 'blob' ? res.blob() : res.text();
