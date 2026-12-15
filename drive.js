@@ -52,6 +52,7 @@ async function call(url, opts = {}, as = 'json') {
   if (!hasToken()) { events.onAuthNeeded(); throw new Error('auth'); }
   const res = await fetch(url, { ...opts, headers: { ...(opts.headers || {}), Authorization: `Bearer ${token}` } });
   if (res.status === 401) { token = null; events.onAuthNeeded(); throw new Error('auth'); }
+  if (res.status === 404 && opts.missingOk) return null;
   if (!res.ok) throw new Error(`Drive ${res.status}: ${(await res.text()).slice(0, 300)}`);
   return as === 'json' ? res.json() : as === 'blob' ? res.blob() : res.text();
 }
@@ -70,19 +71,20 @@ export async function folder() {
   return (folderId = made.id);
 }
 
-/** Every file in the folder: { id, md5Checksum, modifiedTime, appProperties }. */
+/** Every file in the folder: { id, md5Checksum, createdTime, modifiedTime, appProperties }. */
 export async function list() {
   const f = await folder();
   const out = []; let page = '';
   do {
     const r = await call(`${API}/files?pageSize=1000&q=${q(`'${f}' in parents and trashed=false`)}` +
-      `&fields=${q('nextPageToken,files(id,md5Checksum,modifiedTime,appProperties)')}` + (page ? `&pageToken=${q(page)}` : ''));
+      `&fields=${q('nextPageToken,files(id,md5Checksum,createdTime,modifiedTime,appProperties)')}` + (page ? `&pageToken=${q(page)}` : ''));
     out.push(...r.files); page = r.nextPageToken || '';
   } while (page);
   return out;
 }
 
-export const meta = id => call(`${API}/files/${id}?fields=id,md5Checksum,trashed`);
+/** { id, md5Checksum, trashed }, or null if the file does not exist (any more) for us. */
+export const meta = id => call(`${API}/files/${id}?fields=id,md5Checksum,trashed`, { missingOk: true });
 export const downloadText = id => call(`${API}/files/${id}?alt=media`, {}, 'text');
 export const downloadBlob = id => call(`${API}/files/${id}?alt=media`, {}, 'blob');
 
@@ -98,6 +100,21 @@ export async function upload(id, metadata, body, mime) {
     method: id ? 'PATCH' : 'POST', headers: { 'Content-Type': `multipart/related; boundary=${boundary}` }, body: blob,
   });
 }
+
+/**
+ * After our upload (MD5 `ours`) of a file whose MD5 was `before` when we read it: the id of the
+ * revision someone else saved in between, or null if the one just before ours is the one we read.
+ */
+export async function overwritten(id, before, ours) {
+  const r = await call(`${API}/files/${id}/revisions?pageSize=1000&fields=${q('revisions(id,md5Checksum)')}`);
+  const list = r.revisions || [];
+  let i = list.length - 1;
+  while (i >= 0 && list[i].md5Checksum !== ours) i--;
+  if (i < 1) return null;
+  return list[i - 1].md5Checksum === before ? null : list[i - 1].id;
+}
+
+export const downloadRevision = (id, rev) => call(`${API}/files/${id}/revisions/${rev}?alt=media`, {}, 'text');
 
 export const trash = id => call(`${API}/files/${id}?fields=id`, {
   method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ trashed: true }),

@@ -1,6 +1,7 @@
-import * as drive from './drive.js?v=202612150413';
-import { bounds, css, drawAll, drawInk, drawPaper, images, pageArea, shapePath, BOXED, thumbnail, FONT, LINE } from './render.js?v=202612150413';
-import { CLIENT_ID } from './config.js?v=202612150413';
+import * as drive from './drive.js?v=202612151114';
+import { bounds, css, drawAll, drawInk, drawPaper, images, pageArea, shapePath, BOXED, thumbnail, FONT, LINE } from './render.js?v=202612151114';
+import { CLIENT_ID } from './config.js?v=202612151114';
+import { contentKey, merge, pending, syncNote } from './sync.js?v=202612151114';
 
 const $ = s => document.querySelector(s);
 const el = (tag, attrs = {}, ...kids) => {
@@ -37,8 +38,9 @@ const savePrefs = () => {
 // ---- Drive state ----------------------------------------------------------------------
 
 /**
- * noteId → { fileId, md5, note }. Changes are detected by the file's MD5 and then by content:
- * Drive's `version` moves by itself, without edits, and must not be read as a change.
+ * noteId → { fileId, md5, note } as on Drive (fileId null: created here, not uploaded yet).
+ * Changes are detected by the file's MD5, never by Drive's `version` (it moves by itself).
+ * The sync rules are in sync.js.
  */
 const notes = new Map();
 /** image name → fileId */
@@ -58,56 +60,50 @@ images.get = name => {
   return null;
 };
 
-/** The content that matters (no `updated`), with sorted keys and 2-decimal numbers: equal key = same note. */
-function key(n) {
-  const norm = v => Array.isArray(v) ? v.map(norm) : v && typeof v === 'object'
-    ? Object.fromEntries(Object.keys(v).sort().map(k => [k, norm(v[k])])) : typeof v === 'number' ? r2(v) : v;
-  return JSON.stringify(norm({ title: n.title, paper: n.paper, ext: !!n.ext, elements: n.elements }));
-}
-
-/** Three-way merge, as on the tablet: Drive's copy with what was added/changed/deleted here on top. */
-function merge(base, ours, theirs) {
-  const k = e => key({ elements: [e] });
-  const b = new Map(base.elements.map(e => [e.id, e])), o = new Map(ours.elements.map(e => [e.id, e]));
-  const deletedHere = new Set([...b.keys()].filter(id => !o.has(id)));
-  const changedHere = new Map(ours.elements.filter(e => b.has(e.id) && k(b.get(e.id)) !== k(e)).map(e => [e.id, e]));
-  const theirIds = new Set(theirs.elements.map(e => e.id));
-  const elements = [...theirs.elements.filter(e => !deletedHere.has(e.id)).map(e => changedHere.get(e.id) || e),
-    ...ours.elements.filter(e => (!b.has(e.id) || changedHere.has(e.id)) && !theirIds.has(e.id))];
-  const pick = f => (ours[f] !== base[f] ? ours[f] : theirs[f]);
-  return { ...theirs, title: pick('title'), paper: pick('paper'), ext: pick('ext'), updated: Math.max(ours.updated, theirs.updated), elements };
-}
-
-const fileName = n => `${n.title.trim() || 'Nota senza titolo'} (${n.id.slice(0, 8)}).tratto.json`;
-const encode = n => JSON.stringify(n);
-
 async function refresh() {
   setStatus('Aggiorno…');
   const files = await drive.list();
   imageFiles.clear();
-  const seen = new Set();
-  await Promise.all(files.map(async f => {
+  // several files for one note (created on both sides at once): the oldest, as on the tablet
+  const byNote = new Map();
+  for (const f of files) {
     const p = f.appProperties || {};
     if (p.kind === 'image' && p.image) imageFiles.set(p.image, f.id);
-    if (p.kind !== 'note' || !p.noteId) return;
-    seen.add(p.noteId);
-    const have = notes.get(p.noteId);
-    if (have && have.md5 === f.md5Checksum) return;
-    if (editor?.note.id === p.noteId) return; // open here: the editor checks it itself
+    if (p.kind !== 'note' || !p.noteId) continue;
+    const o = byNote.get(p.noteId);
+    const older = !o || (f.createdTime || '') < (o.createdTime || '') || (f.createdTime === o.createdTime && f.id < o.id);
+    if (older) byNote.set(p.noteId, f);
+  }
+  const seen = new Set(byNote.keys());
+  await Promise.all([...byNote].map(async ([noteId, f]) => {
+    const have = notes.get(noteId);
+    if (have && have.fileId === f.id && have.md5 === f.md5Checksum) return;
+    if (editor?.note.id === noteId) return; // open here: the editor checks it itself
     const note = JSON.parse(await drive.downloadText(f.id));
-    notes.set(p.noteId, { fileId: f.id, md5: f.md5Checksum, note, thumb: null });
+    notes.set(noteId, { fileId: f.id, md5: f.md5Checksum, note, thumb: null });
   }));
-  for (const id of [...notes.keys()]) if (!seen.has(id) && editor?.note.id !== id) notes.delete(id);
+  for (const [id, e] of [...notes]) if (!seen.has(id) && e.fileId && editor?.note.id !== id) notes.delete(id);
   setStatus('');
   renderList();
 }
 
-async function saveNote(note, entry) {
-  const meta = { name: fileName(note), appProperties: { kind: 'note', noteId: note.id } };
-  const r = await drive.upload(entry?.fileId || null, meta, encode(note), 'application/json');
-  const e = { fileId: r.id, md5: r.md5Checksum, note, thumb: null };
-  notes.set(note.id, e);
-  return e;
+/** Edits kept in the browser from an earlier visit (closed tab, offline, expired sign-in): to Drive now. */
+let flushing = false;
+async function flushPending() {
+  if (flushing) return;
+  flushing = true;
+  try {
+    for (const p of await pending.all()) {
+      const id = p.note.id;
+      if (editor?.note.id === id) continue; // the editor saves it
+      // not uploaded yet as far as we knew, but on Drive after all (tab closed mid-save): merge into it
+      const fileId = p.fileId ?? notes.get(id)?.fileId ?? null;
+      const r = await syncNote(p.note, fileId === p.fileId ? p.base : null, fileId, fileId === p.fileId ? p.md5 : null);
+      if (!r.deleted) notes.set(id, { fileId: r.fileId, md5: r.md5, note: r.note, thumb: null });
+      await pending.del(id);
+    }
+  } finally { flushing = false; }
+  renderList();
 }
 
 // ---- list -----------------------------------------------------------------------------
@@ -138,16 +134,18 @@ function renderList() {
 async function deleteNote(id) {
   const e = notes.get(id);
   if (!e || !confirm(`Eliminare «${e.note.title.trim() || 'Nota senza titolo'}»? Verrà spostata nel cestino di Drive e sparirà anche dal tablet.`)) return;
-  await drive.trash(e.fileId);
-  notes.delete(id);
+  if (e.fileId) await drive.trash(e.fileId);
+  notes.delete(id); pending.del(id);
   renderList();
 }
 
 async function newNote() {
   const now = Date.now();
-  const note = { v: 1, id: crypto.randomUUID(), title: '', created: now, updated: now, paper: localStorage.getItem('tratto.paper') || 'LINES', pageWidth: 1440, elements: [] };
-  await saveNote(note, null);
-  openNote(note.id);
+  const note = { v: 1, id: crypto.randomUUID(), title: '', created: now, updated: now, paper: localStorage.getItem('tratto.paper') || 'LINES', pageWidth: 1440, elements: [], del: {} };
+  notes.set(note.id, { fileId: null, md5: null, note, thumb: null });
+  await pending.put(note.id, { note, base: null, fileId: null, md5: null });
+  await openNote(note.id);
+  editor.dirty = true; editor.save(); // uploaded at once (or kept here until it can be)
 }
 
 function showList() {
@@ -165,10 +163,12 @@ function showList() {
   renderList();
 }
 
-function openNote(id) {
+async function openNote(id) {
   const e = notes.get(id);
   if (!e) return;
-  editor = new Editor(e.note, e.md5);
+  const p = await pending.get(id); // edits from an earlier visit not on Drive yet
+  editor = p ? new Editor(p.note, p.base, p.md5, true) : new Editor(e.note, e.note, e.md5, false);
+  if (p) editor.save();
 }
 
 function fail(err) {
@@ -180,12 +180,13 @@ function fail(err) {
 // ---- editor ---------------------------------------------------------------------------
 
 class Editor {
-  constructor(note, md5) {
+  /** base/md5: the note and its file's MD5 as last synced; dirty: `note` has edits not on Drive. */
+  constructor(note, base, md5, dirty) {
     this.note = structuredClone(note);
-    this.base = structuredClone(note); // as last loaded/saved: the base for merging
+    this.base = base && structuredClone(base); // the base for merging (sync.js)
     this.md5 = md5;
     this.undo = []; this.redo = [];
-    this.dirty = false;
+    this.dirty = dirty;
     this.nextId = Date.now() * 1000;
     this.buildUi();
     this.canvas = $('#page');
@@ -195,7 +196,7 @@ class Editor {
     this.live = null; this.pointers = new Map();
     this.fit();
     this.bind();
-    this.poll = setInterval(() => this.checkRemote(), 30000);
+    this.poll = setInterval(() => this.save(), 30000);
   }
 
   // UI ------------------------------------------------------------------------
@@ -524,75 +525,70 @@ class Editor {
     if (content) this.invalidate();
     $('#undo').disabled = !this.undo.length; $('#redo').disabled = !this.redo.length;
     setStatus('Modificato');
+    this.note.updated = Date.now();
+    this.keep();
     clearTimeout(this.saveTimer);
     this.saveTimer = setTimeout(() => this.save(), 1500);
   }
 
+  /** Keeps the edits in the browser until they are on Drive. */
+  keep() {
+    const e = notes.get(this.note.id);
+    pending.put(this.note.id, { note: structuredClone(this.note), base: this.base, fileId: e?.fileId ?? null, md5: this.md5 });
+  }
+
+  /**
+   * Brings the open note in step with Drive (sync.js): uploads the edits made here and takes in
+   * those made elsewhere. Also run every 30 s without edits, to see the tablet's.
+   */
   async save() {
-    clearTimeout(this.saveTimer);
-    if (!this.dirty || this.saving) return;
-    this.saving = true; this.dirty = false;
-    setStatus('Salvataggio…');
+    clearTimeout(this.saveTimer); this.saveTimer = null;
+    if (this.saving || this.closed) return;
+    if (this.live || this.textEdit) { // not under the pen or the keyboard: a moment later
+      if (this.dirty) this.saveTimer = setTimeout(() => this.save(), 1500);
+      return;
+    }
+    this.saving = true;
+    const wasDirty = this.dirty; this.dirty = false;
+    const snapshot = structuredClone(this.note);
+    if (wasDirty) setStatus('Salvataggio…');
     try {
-      this.note.updated = Date.now();
-      let entry = notes.get(this.note.id);
-      if (entry) {
-        const m = await drive.meta(entry.fileId);
-        if (m.trashed) entry = null; // deleted elsewhere while open here: saved again as new
-        else if (m.md5Checksum !== this.md5) {
-          const remote = JSON.parse(await drive.downloadText(entry.fileId));
-          if (key(remote) !== key(this.base)) {
-            // really changed elsewhere too: put both sets of changes together
-            this.note = merge(this.base, this.note, remote);
-            this.invalidate();
-          }
-        }
-      }
-      const snapshot = structuredClone(this.note);
-      const e = await saveNote(snapshot, entry);
-      this.md5 = e.md5; this.base = snapshot;
-      setStatus(this.dirty ? 'Modificato' : 'Salvato');
+      const entry = notes.get(snapshot.id);
+      const r = await syncNote(snapshot, this.base, entry?.fileId ?? null, this.md5);
+      if (r.deleted) { setStatus('Eliminata altrove'); return; }
+      // edits made while this ran go on top of the result
+      this.note = this.dirty ? merge(snapshot, this.note, r.note) : structuredClone(r.note);
+      this.base = r.note; this.md5 = r.md5;
+      notes.set(snapshot.id, { fileId: r.fileId, md5: r.md5, note: r.note, thumb: null });
+      if (contentKey(r.note) !== contentKey(snapshot)) {
+        // changes from elsewhere: the undo history refers to the page as it was
+        this.undo = []; this.redo = [];
+        this.closeText();
+        $('#title').value = this.note.title; $('#paper').value = this.note.paper;
+        this.syncUi(); this.invalidate();
+        setStatus(wasDirty ? 'Salvato, con le modifiche fatte altrove' : 'Aggiornata con le modifiche fatte altrove');
+      } else if (wasDirty) setStatus(this.dirty ? 'Modificato' : 'Salvato');
+      if (this.dirty) this.keep(); else pending.del(snapshot.id);
     } catch (err) {
-      this.dirty = true;
-      setStatus(err.message === 'auth' ? 'Da salvare: accedi di nuovo' : 'Non salvato: ' + err.message);
-      if (err.message !== 'auth') this.saveTimer = setTimeout(() => this.save(), 10000);
+      if (wasDirty) this.dirty = true;
+      if (this.dirty) setStatus(err.message === 'auth' ? 'Da salvare: accedi di nuovo (le modifiche restano qui)' : 'Non ancora salvato su Drive: ' + err.message + ' (le modifiche restano qui)');
+      if (err.message !== 'auth' && this.dirty) this.saveTimer = setTimeout(() => this.save(), 10000);
     } finally {
       this.saving = false;
-      if (this.dirty && !this.saveTimer) this.saveTimer = setTimeout(() => this.save(), 1500);
+      if (this.dirty && !this.saveTimer && !this.closed) this.saveTimer = setTimeout(() => this.save(), 1500);
     }
-  }
-
-  load(note, md5) {
-    this.closeText();
-    this.note = structuredClone(note); this.base = structuredClone(note); this.md5 = md5;
-    this.undo = []; this.redo = []; this.dirty = false;
-    $('#title').value = note.title; $('#paper').value = note.paper;
-    this.syncUi(); this.invalidate();
-  }
-
-  async checkRemote() {
-    if (this.dirty || this.saving || this.live || this.textEdit) return;
-    try {
-      const entry = notes.get(this.note.id); if (!entry) return;
-      const m = await drive.meta(entry.fileId);
-      if (m.md5Checksum === this.md5 || m.trashed) return;
-      const remote = JSON.parse(await drive.downloadText(entry.fileId));
-      if (this.dirty || this.saving) return; // the save will merge
-      if (key(remote) === key(this.base)) { this.md5 = m.md5Checksum; return; } // same content
-      notes.set(remote.id, { fileId: entry.fileId, md5: m.md5Checksum, note: remote, thumb: null });
-      this.load(remote, m.md5Checksum);
-      setStatus('Aggiornata dal tablet');
-    } catch { /* offline: try later */ }
   }
 
   async back() {
     this.closeText();
+    while (this.saving) await new Promise(r => setTimeout(r, 100));
     await this.save();
     showList();
-    refresh().catch(fail);
+    refresh().then(flushPending).catch(fail);
   }
 
   close() {
+    this.closed = true;
     clearInterval(this.poll); clearTimeout(this.saveTimer);
     removeEventListener('resize', this.onResize); removeEventListener('keydown', this.onKey); removeEventListener('keyup', this.onKey);
     removeEventListener('beforeunload', this.onUnload); document.removeEventListener('click', this.onDocClick);
@@ -623,12 +619,12 @@ function loginScreen(message) {
 function authBanner() {
   if ($('#reauth')) return;
   document.body.append(el('div', { id: 'reauth' }, 'La sessione Google è scaduta. ',
-    el('button', { class: 'primary', onclick: () => drive.signIn().then(() => { $('#reauth')?.remove(); editor?.save(); }).catch(() => {}) }, 'Accedi di nuovo')));
+    el('button', { class: 'primary', onclick: () => drive.signIn().then(() => { $('#reauth')?.remove(); editor?.save(); flushPending().catch(fail); }).catch(() => {}) }, 'Accedi di nuovo')));
 }
 
 async function start() {
   if (!editor) showList();
-  try { await refresh(); } catch (e) { fail(e); }
+  try { await refresh(); await flushPending(); } catch (e) { fail(e); }
   setInterval(() => { if (!editor && drive.hasToken()) refresh().catch(fail); }, 60000);
 }
 
@@ -636,5 +632,6 @@ window.addEventListener('load', () => {
   if (!CLIENT_ID || CLIENT_ID.startsWith('YOUR')) { loginScreen('Manca il client OAuth in config.js.'); return; }
   drive.init(CLIENT_ID);
   drive.events.onAuthNeeded = authBanner;
+  addEventListener('online', () => { editor?.save(); if (drive.hasToken()) flushPending().catch(fail); });
   loginScreen();
 });
