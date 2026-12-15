@@ -1,6 +1,6 @@
-import * as drive from './drive.js';
-import { bounds, css, drawAll, drawInk, drawPaper, images, pageArea, shapePath, BOXED, thumbnail, FONT, LINE } from './render.js';
-import { CLIENT_ID } from './config.js';
+import * as drive from './drive.js?v=202612150413';
+import { bounds, css, drawAll, drawInk, drawPaper, images, pageArea, shapePath, BOXED, thumbnail, FONT, LINE } from './render.js?v=202612150413';
+import { CLIENT_ID } from './config.js?v=202612150413';
 
 const $ = s => document.querySelector(s);
 const el = (tag, attrs = {}, ...kids) => {
